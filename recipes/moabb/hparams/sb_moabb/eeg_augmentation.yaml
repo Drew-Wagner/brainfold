@@ -1,0 +1,49 @@
+# Step 2 of nested_search.py with augmentations from the motor-imagery literature, instead of
+# SpeechBrain-MOABB's speech ones (CutCat, RandAmp, RandomShift, AddNoise):
+#   python nested_search.py hparams/sb_moabb/bnci2014001_eegnet.yaml --out ... \
+#       --step1-from results/h100-mig/sb-nested-1666607 --step2 hparams/sb_moabb/eeg_augmentation.yaml
+#
+# Each transform is on (probability 0.5 per example, as Rommel et al.) or off, and replaces the
+# trial in the batch (braindecode's AugmentedDataLoader) instead of SpeechBrain's added copies.
+# Magnitude ranges are centred on Rommel et al.'s best values for BCI IV 2a (= BNCI2014001).
+#
+# - FT surrogate (Schwabedal et al., 2019): Rommel's best MI augmentation at every training-set
+#   size, best at the largest phase noise (0.9 x 2 pi).
+# - Frequency shift (Rommel et al., 2022): close to FT surrogate on MI; best 2.7 Hz of 0-3 Hz.
+# - Channel dropout (Saeed et al., 2021): Rommel's best on the larger MI training sets.
+# - Smooth time mask (Mohsenvand et al., 2020): best time augmentation on larger MI sets; best
+#   1.6 s of a 4 s window, so given here as a fraction of the window (searched windows are 1-4 s).
+# - Band-stop (Mohsenvand et al., 2020): up to 17% on small MI sets, not significant overall;
+#   best 0.4 Hz.
+# - Time reverse: Rommel's best on the smallest MI sets.
+# - Sign flip: no effect on MI in Rommel (their ShallowNet squares, which EEGNet doesn't);
+#   kept because both version-2 searches chose it.
+# - Segment recombination (Lotte, 2015; EEG Conformer's S&R, Song et al., 2023; "recombination
+#   of segmentation" in Lashgari et al., 2020): each of n equal segments from a random training
+#   trial of the same class. Class-preserving, unlike CutCat, which mixes in any class.
+# - Hemisphere recombination (Pei et al., 2021, BAR): the right hemisphere from a random training
+#   trial of the same class; beat noise and flipping with EEGNet.
+#
+# Left out: Gaussian noise (no robust gain on MI in Rommel), channel shuffle and channel symmetry
+# without label swap (harmful on MI: hand imagery is lateralized), sensor rotations (not
+# significant, and need interpolation), mixup (no MI-specific evidence; implemented as
+# aug_mixup_p / aug_mixup_alpha if wanted).
+augment: eeg
+first_trial: all_off  # the first trial has every transform off: no augmentation
+select: n_transforms  # fewest transforms within one standard error of the best (paired by subject)
+search:
+  aug_ft_surrogate_p: choices([0.0, 0.5])
+  aug_ft_surrogate_phase: uniform(0.5, 1.0)  # phase noise up to this x 2 pi
+  aug_frequency_shift_p: choices([0.0, 0.5])
+  aug_frequency_shift_hz: uniform(0.5, 3.0)
+  aug_channels_dropout_p: choices([0.0, 0.5])
+  aug_channels_dropout_drop: uniform(0.1, 1.0)
+  aug_time_mask_p: choices([0.0, 0.5])
+  aug_time_mask_frac: uniform(0.1, 0.5)  # of the window
+  aug_bandstop_p: choices([0.0, 0.5])
+  aug_bandstop_hz: uniform(0.2, 2.0)
+  aug_time_reverse_p: choices([0.0, 0.5])
+  aug_sign_flip_p: choices([0.0, 0.5])
+  aug_segments_p: choices([0.0, 0.5])
+  aug_segments_n: uniform(2, 8, discrete=True)
+  aug_hemispheres_p: choices([0.0, 0.5])

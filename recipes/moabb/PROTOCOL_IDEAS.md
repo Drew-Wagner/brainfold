@@ -36,7 +36,7 @@ doc "Adaptive Subject and Seed Allocation for EEG Hyperparameter Search"
 | # | Idea | Status |
 |---|---|---|
 | 1 | Search preprocessing in its own step | idea |
-| 2 | EEG-specific augmentation | idea |
+| 2 | EEG-specific augmentation | `--step2 hparams/sb_moabb/eeg_augmentation.yaml` |
 | 3 | Validation by cross-validation within the training data | `nested_search.py` (blocks of runs) |
 | 4 | Several seeds per trial, different between trials | `nested_search.py` |
 | 5 | Adaptive allocation of folds and seeds (racing) | proposal doc |
@@ -64,13 +64,33 @@ hyperparameters, in 50 trials.
 
 ### 2. EEG-specific augmentation
 
-Replace step 2's speech augmentations with EEG ones, e.g. from
-`braindecode.augmentation`: frequency shift, FT surrogate, channel dropout,
-smooth time mask, band-stop filtering, sign flip, mixup.
-Rommel et al. (2022, "Data augmentation for learning predictive models on EEG:
-a systematic comparison") compared these, motor imagery included; start from
-the ones they found useful. Also test whether augmentation helps at all once
-the validation is less noisy (idea 3); our step 2 will show what theirs adds.
+`nested_search.py --step1-from <earlier search> --step2 hparams/sb_moabb/eeg_augmentation.yaml`
+reruns only step 2, from an earlier search's chosen step-1 configuration, with
+augmentations from the motor-imagery literature instead of SpeechBrain's speech
+ones. The file gives each choice and its source. In short:
+
+- From Rommel et al. (2022), whose motor-imagery results are on BNCI2014001
+  itself: FT surrogate (their best at every training-set size), frequency
+  shift, channel dropout and smooth time mask (best on the larger sets),
+  band-stop, time reverse (best on the smallest), sign flip. Magnitudes are
+  centred on their best values. These are branch `protocol-improvements`'
+  packed transforms, tested against braindecode.
+- Class-preserving recombination, which the motor-imagery reviews add (Lotte,
+  2015; Lashgari et al., 2020): each of n time segments from another training
+  trial of the same class (EEG Conformer's S&R), or the right hemisphere from
+  one (Pei et al., 2021, BAR). CutCat, by contrast, mixes in any class.
+- Left out: Gaussian noise, channel shuffle and symmetry, sensor rotations,
+  mixup (no gain, or harmful, on motor imagery in Rommel et al.).
+- Each transform is on (p = 0.5) or off and replaces the trial (braindecode's
+  way), so a batch is not doubled as in SpeechBrain's step 2. The first trial
+  has every transform off, and the chosen trial is the one with the fewest
+  transforms within one standard error of the best: no augmentation wins
+  unless augmentation is better by more than one standard error.
+
+Not tried yet: cropped training or window jitter (Schirrmeister et al., 2017;
+sliding windows gave among the largest gains in Lashgari et al.'s review). It
+changes the window, so it belongs with preprocessing (idea 1), and the window
+can't start before the cue in MOABB's BNCI2014001 epochs.
 
 ### 3. Cross-validation within the training data
 

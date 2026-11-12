@@ -224,6 +224,236 @@ def test_pack_equals_members(optimizer, avg_models):
 
 # ---- nested_search.py ---------------------------------------------------------------------------
 
+# ---- EEG augmentation (ported from branch protocol-improvements) and recombination -----------------
+
+
+
+def test_hash_matches_python():
+    def lowbias32(x):
+        x &= 0xFFFFFFFF
+        x ^= x >> 16
+        x = (x * 0x7FEB352D) & 0xFFFFFFFF
+        x ^= x >> 15
+        x = (x * 0x846CA68B) & 0xFFFFFFFF
+        return x ^ (x >> 16)
+
+    values = torch.randint(0, 2**32, (2000,), dtype=torch.int64, generator=torch.Generator().manual_seed(0))
+    assert protocol._hash32(values).tolist() == [lowbias32(v) for v in values.tolist()]
+
+
+def test_member_draws_dont_depend_on_the_pack():
+    seeds = [5, 9, 5, 1986]
+    packed = protocol.member_uniform(seeds, 17, 3, (8, 4), "cpu")
+    assert packed.shape == (8, 4, 4)
+    for k, seed in enumerate(seeds):
+        torch.testing.assert_close(packed[:, k], protocol.member_uniform([seed], 17, 3, (8, 4), "cpu")[:, 0])
+    assert not torch.equal(packed[:, 0], packed[:, 1])  # other seeds, other draws
+    assert not torch.equal(packed, protocol.member_uniform(seeds, 18, 3, (8, 4), "cpu"))  # and every step
+    u = protocol.member_uniform(list(range(50)), 0, 0, (2000,), "cpu")
+    assert 0 <= u.min() and u.max() < 1 and abs(u.mean() - 0.5) < 0.01 and abs(u.var() - 1 / 12) < 0.002
+
+
+def test_beta_draws():
+    alpha = 0.4
+    g1 = protocol._member_gamma(list(range(20)), 3, 0, (5000,), alpha, "cpu")
+    g2 = protocol._member_gamma(list(range(20)), 3, 500, (5000,), alpha, "cpu")
+    lam = g1 / (g1 + g2)
+    assert abs(g1.mean() - alpha) < 0.02  # Gamma(a, 1) has mean a
+    assert abs(lam.mean() - 0.5) < 0.01 and abs(lam.var() - 1 / (4 * (2 * alpha + 1))) < 0.005
+
+
+EEG_AUG = dict(time_reverse_p=0.5, sign_flip_p=0.5, ft_surrogate_p=0.5, ft_surrogate_phase=0.9, frequency_shift_p=0.5,
+               frequency_shift_hz=2.7, bandstop_p=0.5, bandstop_hz=1.0, time_mask_p=0.5, time_mask_s=0.3,
+               channels_dropout_p=0.5, channels_dropout_drop=0.4)
+
+
+def test_eeg_augment_pack_equals_members():
+    x = torch.randn(12, 4, 3, 101, dtype=torch.float64)
+    seeds = [3, 4, 3, 8]
+    packed = protocol.eeg_augment(x, seeds, 7, 50.0, **EEG_AUG)
+    for k, seed in enumerate(seeds):
+        alone = protocol.eeg_augment(x[:, k : k + 1], [seed], 7, 50.0, **EEG_AUG)
+        torch.testing.assert_close(packed[:, k : k + 1], alone)
+    changed = (packed - x).abs().flatten(2).amax(-1) > 1e-9  # (B, K): some transform applied
+    assert changed.any() and not changed.all()
+
+
+class _Draws(np.random.RandomState):
+    """A RandomState whose uniform() returns given draws, to give braindecode ours."""
+
+    def __init__(self, draws):
+        super().__init__(0)
+        self.draws = draws
+
+    def uniform(self, low=0.0, high=1.0, size=None):
+        return low + (high - low) * self.draws
+
+
+@pytest.mark.parametrize("transform", ["time_reverse", "sign_flip", "ft_surrogate", "frequency_shift", "time_mask",
+                                       "channels_dropout"])
+def test_eeg_transforms_match_braindecode(transform, monkeypatch):
+    """Each transform alone, applied to every example (p = 1), against braindecode's functional with our draws."""
+    from braindecode.augmentation import functional as bf
+
+    B, K, C, T, fs, step = 6, 3, 4, 100, 50.0, 11
+    x = torch.randn(B, K, C, T)
+    seeds = [1, 2, 3]
+    y = torch.zeros(B)
+    out = protocol.eeg_augment(x, seeds, step, fs, **{f"{transform}_p": 1.0}, ft_surrogate_phase=0.7,
+                               frequency_shift_hz=2.5, time_mask_s=0.4, channels_dropout_drop=0.3)
+    for k in range(K):
+        if transform == "time_reverse":
+            ref = bf.time_reverse(x[:, k], y)[0]
+        elif transform == "sign_flip":
+            ref = bf.sign_flip(x[:, k], y)[0]
+        elif transform == "ft_surrogate":
+            u = protocol.member_uniform(seeds, step, protocol._FT, (B, 1, (T - 1) // 2), "cpu")[:, k]
+            phase = 2j * np.pi * u.numpy()
+            full = lambda b, c, n, device, random_state: torch.from_numpy(np.concatenate(
+                [np.zeros((b, c, 1)), phase, np.zeros((b, c, 1)), -phase[..., ::-1]], -1))  # T even
+            monkeypatch.setitem(bf._new_random_fft_phase, 0, full)
+            ref = bf.ft_surrogate(x[:, k], y, 0.7, channel_indep=False)[0]
+        elif transform == "frequency_shift":
+            u = protocol.member_uniform(seeds, step, protocol._SHIFT, (B,), "cpu")[:, k]
+            ref = bf.frequency_shift(x[:, k], y, (2 * u - 1).float() * 2.5, fs)[0]
+        elif transform == "time_mask":
+            u = protocol.member_uniform(seeds, step, protocol._MASK, (B, 1, 1), "cpu")[:, k, 0, 0]
+            length = round(0.4 * fs)
+            ref = bf.smooth_time_mask(x[:, k], y, u * (T - length), length)[0]
+        else:
+            u = protocol.member_uniform(seeds, step, protocol._DROPOUT, (B, C), "cpu")[:, k]
+            ref = bf.channels_dropout(x[:, k], y, 0.3, random_state=_Draws(u.numpy()))[0]
+        torch.testing.assert_close(out[:, k], ref.float(), atol=2e-5, rtol=1e-4)
+
+
+def test_bandstop_removes_the_band_only():
+    B, K, C, T, fs = 5, 2, 3, 200, 100.0
+    x = torch.randn(B, K, C, T, dtype=torch.float64)
+    out = protocol.eeg_augment(x, [4, 5], 2, fs, bandstop_p=1.0, bandstop_hz=2.0)
+    centre = 1 + 1.0 + protocol.member_uniform([4, 5], 2, protocol._BANDSTOP, (B, 1, 1), "cpu") * (fs / 2 - 2 - 2.0)
+    freqs = torch.fft.rfftfreq(T, 1 / fs, dtype=torch.float64)
+    band = ((freqs - centre).abs() <= 1.0).expand(B, K, C, -1)
+    f_in, f_out = torch.fft.rfft(x), torch.fft.rfft(out)
+    assert band.sum(-1).min() >= 3  # 2 Hz at 0.5 Hz resolution
+    assert f_out.abs()[band].max() < 1e-9
+    torch.testing.assert_close(f_out[~band], f_in[~band])
+
+
+def test_mixup_matches_braindecode():
+    from braindecode.augmentation import functional as bf
+
+    B, K = 8, 3
+    x = torch.randn(B, K, 2, 30)
+    perm, lam = protocol.mixup_draws([1, 2, 3], 4, B, K, 0.5, 0.4, "cpu")
+    assert (lam == 1).any() and (lam < 1).any()
+    for k in range(K):
+        assert sorted(perm[:, k].tolist()) == list(range(B))
+        mixed = lam[:, k, None, None].float() * x[:, k] + (1 - lam[:, k, None, None].float()) * x[perm[:, k], k]
+        torch.testing.assert_close(mixed, bf.mixup(x[:, k], torch.zeros(B), lam[:, k].float(), perm[:, k])[0])
+
+
+@pytest.mark.parametrize("mixup_p", [0.0, 0.5])
+def test_pack_equals_members_with_eeg_augmentation(mixup_p):
+    g = torch.Generator().manual_seed(0)
+    X = torch.randn(60, 6, 120, generator=g, dtype=torch.float64) * 5 + 1
+    Xn = protocol.standardize(X)
+    y = torch.randint(3, (60,), generator=g)
+    train_idx = torch.stack([torch.arange(0, 30), torch.randperm(60, generator=g)[:30], torch.arange(30, 60)])
+    seeds = [3, 4, 3]
+    hp = dict(cnn_temporal_kernels=4, cnn_spatial_depth_multiplier=2, cnn_septemporal_point_kernels_ratio_=4,
+              cnn_temporal_kernelsize=25, cnn_septemporal_kernelsize_=5, cnn_septemporal_pool=4, dropout=0.0,
+              bn_momentum=0.1)
+    kwargs = protocol.eegnet_kwargs(hp, 6, 3, 120)
+    settings = dict(number_of_epochs=3, lr=5e-3, batch_size=8, avg_models=1)
+    eeg_aug = dict(EEG_AUG, mixup_p=mixup_p, mixup_alpha=0.4)
+    packed = protocol.build(kwargs, seeds, "cpu").double()
+    packed, losses = protocol.fit(packed, X, Xn, y, train_idx, seeds, settings, "schedule-free", eeg_aug=eeg_aug,
+                                  sample_rate=40.0)
+    for k, seed in enumerate(seeds):
+        alone = protocol.build(kwargs, [seed], "cpu").double()
+        alone, alone_losses = protocol.fit(alone, X, Xn, y, train_idx[k : k + 1], [seed], settings, "schedule-free",
+                                           eeg_aug=eeg_aug, sample_rate=40.0)
+        torch.testing.assert_close(losses[:, k : k + 1], alone_losses)
+        for key, value in alone.member_state_dict(0).items():
+            if not key.endswith("num_batches_tracked"):
+                torch.testing.assert_close(packed.member_state_dict(k)[key], value, msg=key)
+
+
+
+def test_same_class_donors_come_from_the_members_own_training_set():
+    g = torch.Generator().manual_seed(1)
+    y = torch.randint(3, (60,), generator=g)
+    train_idx = torch.stack([torch.arange(0, 30), torch.randperm(60, generator=g)[:30]])
+    donors = protocol.SameClassDonors(train_idx, y)
+    idx = train_idx[:, :20].T  # (B, K)
+    for step in range(5):
+        d = donors(idx, [3, 4], step, 0)
+        assert torch.equal(y[d], y[idx])
+        for k in range(2):
+            assert torch.isin(d[:, k], train_idx[k]).all()
+    drawn = torch.cat([donors(idx, [3, 4], step, 0)[:, 0] for step in range(200)])
+    for c in range(3):  # every same-class trial of member 0 gets drawn
+        assert set(drawn[y[drawn] == c].tolist()) == set(train_idx[0][y[train_idx[0]] == c].tolist())
+
+
+def test_recombinations_keep_the_class_and_the_pieces():
+    g = torch.Generator().manual_seed(2)
+    Xn = torch.randn(40, 4, 50, generator=g, dtype=torch.float64)
+    y = torch.randint(2, (40,), generator=g)
+    train_idx = torch.stack([torch.arange(0, 20), torch.arange(20, 40)])
+    donors = protocol.SameClassDonors(train_idx, y)
+    idx = train_idx[:, :16].T
+    x = Xn[idx]
+    seg = protocol.segment_recombine(x, Xn, idx, donors, [5, 6], 3, 0.5, 4)
+    cuts = torch.linspace(0, 50, 5).round().long().tolist()
+    for b in range(16):
+        for k in range(2):
+            same = Xn[train_idx[k][y[train_idx[k]] == y[idx[b, k]]]]
+            for a, e in zip(cuts[:-1], cuts[1:]):  # every segment is some same-class trial's segment
+                assert (same[..., a:e] == seg[b, k, :, a:e]).all(-1).all(-1).any()
+    changed = (seg != x).flatten(2).any(-1)
+    assert changed.any() and not changed.all()
+    right = torch.tensor([False, True, False, True])
+    hem = protocol.hemisphere_recombine(x, Xn, idx, donors, [5, 6], 3, 1.0, right)
+    torch.testing.assert_close(hem[:, :, ~right], x[:, :, ~right])
+    for b in range(16):
+        for k in range(2):
+            same = Xn[train_idx[k][y[train_idx[k]] == y[idx[b, k]]]]
+            assert (same[:, right] == hem[b, k, right]).all(-1).all(-1).any()
+
+
+def test_hemispheres():
+    assert protocol.hemispheres(["C3", "Cz", "C4", "FC1", "CP2", "Pz", "P10"]).tolist() == [
+        False, False, True, False, True, False, True]
+
+
+def test_pack_equals_members_with_recombination():
+    g = torch.Generator().manual_seed(0)
+    X = torch.randn(60, 6, 120, generator=g, dtype=torch.float64) * 5 + 1
+    Xn = protocol.standardize(X)
+    y = torch.randint(3, (60,), generator=g)
+    train_idx = torch.stack([torch.arange(0, 30), torch.randperm(60, generator=g)[:30], torch.arange(30, 60)])
+    seeds = [3, 4, 3]
+    hp = dict(cnn_temporal_kernels=4, cnn_spatial_depth_multiplier=2, cnn_septemporal_point_kernels_ratio_=4,
+              cnn_temporal_kernelsize=25, cnn_septemporal_kernelsize_=5, cnn_septemporal_pool=4, dropout=0.0,
+              bn_momentum=0.1)
+    kwargs = protocol.eegnet_kwargs(hp, 6, 3, 120)
+    settings = dict(number_of_epochs=3, lr=5e-3, batch_size=8, avg_models=2)
+    eeg_aug = dict(EEG_AUG, segments_p=0.5, segments_n=5, hemispheres_p=0.5,
+                   right=torch.tensor([False, True, False, True, False, False]))
+    packed = protocol.build(kwargs, seeds, "cpu").double()
+    packed, losses = protocol.fit(packed, X, Xn, y, train_idx, seeds, settings, "adam", eeg_aug=eeg_aug,
+                                  sample_rate=40.0)
+    for k, seed in enumerate(seeds):
+        alone = protocol.build(kwargs, [seed], "cpu").double()
+        alone, alone_losses = protocol.fit(alone, X, Xn, y, train_idx[k : k + 1], [seed], settings, "adam",
+                                           eeg_aug=eeg_aug, sample_rate=40.0)
+        torch.testing.assert_close(losses[:, k : k + 1], alone_losses)
+        for key, value in alone.member_state_dict(0).items():
+            if not key.endswith("num_batches_tracked"):
+                torch.testing.assert_close(packed.member_state_dict(k)[key], value, msg=key)
+
+
 def test_nested_folds_never_see_the_held_out_session():
     subjects = np.repeat([1, 2], 2 * 288)
     sessions = np.tile(np.repeat(["0train", "1test"], 288), 2)

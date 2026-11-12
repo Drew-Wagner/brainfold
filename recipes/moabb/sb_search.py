@@ -77,6 +77,42 @@ def suggest(trial, space):
     return values
 
 
+# ---- augmentation ---------------------------------------------------------------------------------
+
+def augmentation(hp, cfg, n_times, ch_names):
+    """fit()'s ``aug`` (SpeechBrain-MOABB's) and ``eeg_aug`` arguments; at most one is not None.
+
+    ``hp["augment"]`` False is none; True is the hparams file's ``augment`` mode,
+    ``speechbrain`` (their four transforms, the default) or ``eeg`` (every hp named
+    ``aug_*``: sb_protocol.eeg_augment's arguments, mixup's and the recombinations';
+    ``aug_time_mask_frac`` is the mask's length as a fraction of the window).
+    """
+    mode = cfg.get("augment", "speechbrain") if hp.get("augment", False) is True else hp.get("augment", False)
+    rate = cfg["sample_rate"]
+    if mode is False or mode == "none":
+        return None, None
+    if mode == "speechbrain":
+        shift = 1e-2 * hp["shift_delta_"]
+        return dict(max_num_segments=hp["max_num_segments"], amp_delta=hp["amp_delta"],
+                    min_shift=math.floor(-rate * shift), max_shift=math.floor(rate * shift),
+                    snr_low=hp["snr_white_low"], snr_high=hp["snr_white_low"] + hp["snr_white_delta"]), None
+    if mode == "eeg":
+        eeg = {k[len("aug_"):]: v for k, v in hp.items() if k.startswith("aug_")}
+        if "time_mask_frac" in eeg:
+            eeg["time_mask_s"] = eeg.pop("time_mask_frac") * n_times / rate
+        if "segments_n" in eeg:
+            eeg["segments_n"] = int(eeg["segments_n"])
+        if eeg.get("hemispheres_p", 0) > 0:
+            eeg["right"] = protocol.hemispheres(ch_names)
+        return None, eeg
+    raise ValueError(f"unknown augmentation {mode!r}")
+
+
+def n_transforms(values):
+    """How many augmentations a trial's values turn on: the ``aug_*_p`` probabilities above 0."""
+    return sum(1 for k, v in values.items() if k.startswith("aug_") and k.endswith("_p") and v > 0)
+
+
 # ---- one trial: every fold, packed -----------------------------------------------------------------
 
 def prepare(hp, recordings, cfg, args):
@@ -95,19 +131,15 @@ def prepare(hp, recordings, cfg, args):
     t0 = time.perf_counter()
     X, y, subjects, sessions = recordings.trials(hp["fmin"], hp["fmax"])
     X = protocol.crop(X, cfg["sample_rate"], recordings.interval(), hp["tmin"], hp["tmax"])
-    X = X[:, recordings.channels(hp["n_steps_channel_selection"])]
-    X = torch.from_numpy(X).to(args.device)
+    channels = recordings.channels(hp["n_steps_channel_selection"])
+    X = torch.from_numpy(X[:, channels]).to(args.device)
     data = dict(hp=hp, labels=y, subjects=subjects, sessions=sessions, X=X, Xn=protocol.standardize(X),
+                sample_rate=cfg["sample_rate"],
                 y=torch.from_numpy(y).to(args.device), eval_epochs=eval_epochs)
     data["data_seconds"] = time.perf_counter() - t0
 
-    data["aug"] = None
-    if hp.get("augment", False):
-        shift = 1e-2 * hp["shift_delta_"]
-        data["aug"] = dict(max_num_segments=hp["max_num_segments"], amp_delta=hp["amp_delta"],
-                           min_shift=math.floor(-cfg["sample_rate"] * shift),
-                           max_shift=math.floor(cfg["sample_rate"] * shift),
-                           snr_low=hp["snr_white_low"], snr_high=hp["snr_white_low"] + hp["snr_white_delta"])
+    ch_names = [recordings.info.ch_names[c] for c in channels]
+    data["aug"], data["eeg_aug"] = augmentation(hp, cfg, X.shape[-1], ch_names)
     data["kwargs"] = protocol.eegnet_kwargs(hp, X.shape[1], cfg["n_classes"], X.shape[2])
     return data
 
@@ -139,7 +171,8 @@ def train_runs(data, runs, pack_size, args, label):
             model = protocol.build(data["kwargs"], pack_seeds, device)
             _, member_losses = protocol.fit(model, X, Xn, y, train_idx, pack_seeds, hp, optimizer=args.optimizer,
                                             aug=data["aug"], eval_epochs=data["eval_epochs"], on_eval=on_eval,
-                                            compile=args.compile)
+                                            compile=args.compile, eeg_aug=data["eeg_aug"],
+                                            sample_rate=data["sample_rate"])
         except torch.OutOfMemoryError:
             if len(pack) == 1:
                 raise

@@ -4,6 +4,9 @@
     python nested_search.py hparams/sb_moabb/bnci2014001_eegnet.yaml --out /tmp/smoke --subjects 1 2 3 \\
         --set trials=2 startup_trials=2 final_seeds=1 nested.seeds=1 fixed.number_of_epochs=3 \\
         --set-search step1.number_of_epochs="uniform(2, 4, discrete=True)"   # smoke test
+    python nested_search.py hparams/sb_moabb/bnci2014001_eegnet.yaml --out results/sb-nested/eeg-aug \\
+        --step1-from results/h100-mig/sb-nested-1666607 --step2 hparams/sb_moabb/eeg_augmentation.yaml
+        # step 2 only, from an earlier search's step-1 choice, with EEG augmentations
 
 Three changes to their protocol, in the `nested` section of the hparams file:
 
@@ -54,8 +57,8 @@ import yaml
 from scipy.stats import binom
 
 import sb_protocol as protocol
-from sb_search import (Logger, choose_epoch, epoch_lr, parse_prior, prepare, read_csv, stale_trials_failed, suggest,
-                       train_runs)
+from sb_search import (Logger, choose_epoch, epoch_lr, n_transforms, parse_prior, prepare, read_csv,
+                       stale_trials_failed, suggest, train_runs)
 from tracking import environment, finish_run, start_run, write_csv, write_environment
 from train import load_hparams
 
@@ -152,8 +155,28 @@ def final_evaluation(hp, seeds, held_out, recordings, cfg, args):
 
 # ---- the protocol ------------------------------------------------------------------------------------
 
+def enqueue_all_off(study, space):
+    """Enqueue the trial with every searched ``aug_*_p`` at 0 (no augmentation), unless one is done or waiting.
+
+    The sampler draws the other values, which then have no effect. A trial interrupted
+    while running is marked failed on resuming and enqueued again.
+    """
+    off = {k: 0.0 for k in space if k.startswith("aug_") and k.endswith("_p")}
+    if not off:
+        raise ValueError("first_trial: all_off, but the step searches no aug_*_p")
+    states = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.WAITING, optuna.trial.TrialState.RUNNING)
+    for t in study.get_trials(deepcopy=False, states=states):
+        if all(t.params.get(k, None) == 0.0 for k in off):
+            return
+    study.enqueue_trial(off, skip_if_exists=False)
+
+
 def search(held_out, recordings, cfg, args, storage, log):
-    """Both steps of the search for one held-out session; the chosen hyperparameters."""
+    """Both steps of the search for one held-out session; the chosen hyperparameters.
+
+    With ``--step1-from``, step 1's choice is read from that earlier search's
+    ``heldout<h>/chosen-step1.yaml`` instead, and only the later steps run.
+    """
     nested, metric = cfg["nested"], cfg["metric"]
     out = args.out / f"heldout{held_out}"
     trials_dir = out / "trials"
@@ -162,11 +185,23 @@ def search(held_out, recordings, cfg, args, storage, log):
     hp = dict(cfg["fixed"])
     for step_index, (step, space) in enumerate(cfg["search"].items()):
         hp["augment"] = step_index > 0  # their step 1 runs without augmentation
+        if step_index == 0 and args.step1_from is not None:
+            chosen = yaml.safe_load((args.step1_from / f"heldout{held_out}" / f"chosen-{step}.yaml").read_text())
+            (out / f"chosen-{step}.yaml").write_text(yaml.safe_dump(dict(chosen, source=str(args.step1_from)),
+                                                                    sort_keys=False))
+            hp.update(chosen["values"])
+            if sf:
+                hp["chosen_epochs"] = chosen["epoch"]
+            print(f"heldout{held_out}/{step}: trial {chosen['trial']} of {args.step1_from} "
+                  f"(valid {metric} {chosen['valid']:.4f}): {chosen['values']}", flush=True)
+            continue
         sampler = optuna.samplers.TPESampler(n_startup_trials=cfg["startup_trials"],
                                              n_ei_candidates=cfg["ei_candidates"], seed=cfg["seed"] + held_out)
         study = optuna.create_study(study_name=f"heldout{held_out}-{step}-{args.optimizer}", storage=storage,
                                     sampler=sampler, direction="maximize", load_if_exists=True)
         stale_trials_failed(study)
+        if nested.get("first_trial", {}).get(step) == "all_off":
+            enqueue_all_off(study, space)
         complete = lambda: study.get_trials(deepcopy=False, states=(optuna.trial.TrialState.COMPLETE,))
         while len(complete()) < cfg["trials"]:
             trial = study.ask()
@@ -194,10 +229,14 @@ def search(held_out, recordings, cfg, args, storage, log):
 
         trials = complete()
         measure = nested["select"].get(step)
-        sizes = None if measure is None else [t.user_attrs[measure] for t in trials]
+        if measure == "n_transforms":  # ties go to the higher score; every transform off counts as none
+            sizes = [n_transforms(t.user_attrs["values"]) for t in trials]
+        else:
+            sizes = None if measure is None else [t.user_attrs[measure] for t in trials]
         chosen, table = select([t.user_attrs["per_subject"] for t in trials], sizes, nested["width"],
                                nested["spread"])
         rows = [dict(trial=t.number, **row, params=t.user_attrs["params"], flops=t.user_attrs["flops"],
+                     n_transforms=n_transforms(t.user_attrs["values"]),
                      epoch=t.user_attrs["epoch"], **{f"subject{s}": v for s, v in enumerate(t.user_attrs["per_subject"])},
                      **t.user_attrs["values"]) for t, row in zip(trials, table)]
         write_csv(out / f"{step}-selection.csv", rows)
@@ -233,12 +272,23 @@ def main():
                         help="override the hparams file, e.g. trials=10 nested.seeds=3")
     parser.add_argument("--set-search", nargs="+", action="extend", default=[], metavar="STEP.NAME=PRIOR",
                         help='override or add a prior, e.g. step1.lr="choices([0.001])"')
+    parser.add_argument("--step1-from", type=Path, metavar="DIR",
+                        help="take step 1's choice from this earlier nested search (its heldout<h>/chosen-step1.yaml)")
+    parser.add_argument("--step2", type=Path, metavar="YAML",
+                        help="replace step 2 (augmentation) with this file's, e.g. hparams/sb_moabb/eeg_augmentation.yaml")
     parser.add_argument("--subjects", type=int, nargs="+", help="a subset of subjects (smoke tests)")
     parser.add_argument("--device", type=torch.device, default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--compile", action="store_true", help="train through torch.compile (recompiles per trial)")
     parser.add_argument("--wandb", metavar="PROJECT", help="log to this W&B project (set WANDB_MODE=offline on clusters)")
     args = parser.parse_args()
     cfg = load_hparams(args.hparams, args.set)
+    if args.step2 is not None:
+        path = args.step2 if args.step2.exists() else Path(__file__).parent / args.step2
+        step2 = yaml.safe_load(path.read_text())
+        cfg["augment"] = step2["augment"]
+        cfg["search"]["step2"] = step2["search"]
+        cfg["nested"]["select"]["step2"] = step2.get("select")
+        cfg["nested"].setdefault("first_trial", {})["step2"] = step2.get("first_trial")
     for override in args.set_search:
         key, prior = override.split("=", 1)
         step, name = key.split(".", 1)

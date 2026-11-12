@@ -241,6 +241,233 @@ def augment(x, max_num_segments, amp_delta, min_shift, max_shift, snr_low, snr_h
     return out
 
 
+# ---- EEG augmentation: braindecode.augmentation's transforms on packed batches -----------------------
+
+_MASK32 = 0xFFFFFFFF
+
+
+def _hash32(x):
+    """Chris Wellons' lowbias32 hash, on int64 tensors of 32-bit values (the products wrap modulo 2^64)."""
+    x = x & _MASK32
+    x = x ^ (x >> 16)
+    x = (x * 0x7FEB352D) & _MASK32
+    x = x ^ (x >> 15)
+    x = (x * 0x846CA68B) & _MASK32
+    return x ^ (x >> 16)
+
+
+def member_uniform(seeds, step, stream, shape, device):
+    """U[0, 1) draws (shape[0], K, *shape[1:]), float64, for the K members of a pack.
+
+    Member k's draws are a hash of (seeds[k], step, stream) and their position in
+    ``shape``, so a member gets the same numbers in any pack, or alone; and one
+    kernel draws for every member, where K generators would take K launches.
+    """
+    seeds = torch.as_tensor(seeds, device=device, dtype=torch.int64)
+    key = _hash32(_hash32(_hash32(seeds) + step) + stream)
+    n = torch.arange(math.prod(shape), device=device).reshape(shape[0], 1, *shape[1:])
+    bits = _hash32(key.reshape(1, -1, *[1] * (len(shape) - 1)) ^ _hash32(n))
+    return bits.double() / 2**32
+
+
+def _member_normal(seeds, step, stream, shape, device):
+    u1, u2 = (member_uniform(seeds, step, stream + i, shape, device) for i in (0, 1))
+    return torch.sqrt(-2 * torch.log1p(-u1)) * torch.cos(2 * math.pi * u2)
+
+
+def _member_gamma(seeds, step, stream, shape, a, device, rounds=8):
+    """Gamma(a, 1) draws by Marsaglia and Tsang's method, with ``rounds`` tries (each accepted with p > 0.95)."""
+    boost = a < 1  # Gamma(a) = Gamma(a + 1) U^(1 / a)
+    d = a + boost - 1 / 3
+    c = 1 / math.sqrt(9 * d)
+    out = accepted = None
+    for r in range(rounds):
+        x = _member_normal(seeds, step, stream + 3 * r, shape, device)
+        u = member_uniform(seeds, step, stream + 3 * r + 2, shape, device)
+        v = (1 + c * x) ** 3
+        ok = (v > 0) & (torch.log1p(-u) < 0.5 * x**2 + d - d * v + d * torch.log(v.clamp_min(1e-300)))
+        g = d * v
+        if out is None:
+            out, accepted = g, ok
+        else:
+            out = torch.where(~accepted & ok, g, out)
+            accepted = accepted | ok
+    if boost:
+        out = out * (1 - member_uniform(seeds, step, stream + 3 * rounds, shape, device)) ** (1 / a)
+    return out
+
+
+# the draws of each transform (any distinct integers)
+_APPLY, _FT, _SHIFT, _BANDSTOP, _MASK, _DROPOUT, _MIX_PERM, _MIX_LAM = (1000 * i for i in range(1, 9))
+
+
+def eeg_augment(x, seeds, step, sample_rate, time_reverse_p=0.0, sign_flip_p=0.0, ft_surrogate_p=0.0,
+                ft_surrogate_phase=1.0, frequency_shift_p=0.0, frequency_shift_hz=2.0, bandstop_p=0.0,
+                bandstop_hz=1.0, time_mask_p=0.0, time_mask_s=1.0, channels_dropout_p=0.0, channels_dropout_drop=0.2):
+    """braindecode.augmentation's transforms on a packed batch x (batch, K, C, T), in this order.
+
+    Each ``*_p`` is a transform's probability of applying to an example (braindecode's
+    ``probability``), drawn per example and member; the other arguments are their
+    magnitudes. Every draw is member k's own (``member_uniform`` with ``seeds[k]`` and
+    the optimizer step), so a member is augmented exactly as it would be alone.
+
+    - TimeReverse.
+    - FTSurrogate(phase_noise_magnitude=ft_surrogate_phase, channel_indep=False) and
+      BandstopFilter(bandwidth=bandstop_hz), one multiplication of the spectrum: the
+      band's centre is U(1 + bw/2, fs/2 - 1 - bw/2) Hz as braindecode's, but its FFT bins
+      are zeroed instead of MNE's FIR notch filter (which runs on the CPU, one example
+      at a time).
+    - FrequencyShift(max_delta_freq=frequency_shift_hz): one shift per example, of
+      U(-max, max) Hz, via the analytic signal, as braindecode.
+    - SignFlip, SmoothTimeMask(mask_len_samples=round(time_mask_s * sample_rate)) and
+      ChannelsDropout(p_drop=channels_dropout_drop), one multiplication by their masks.
+
+    The transforms are linear, so this order only matters through the draws.
+    """
+    B, K, C, T = x.shape
+    device = x.device
+    stream = iter(range(_APPLY, _APPLY + 100))
+
+    def applied(p):  # (B, K, 1, 1): whether each example and member gets a transform
+        return member_uniform(seeds, step, next(stream), (B, 1, 1), device) < p
+
+    if time_reverse_p > 0:
+        x = torch.where(applied(time_reverse_p), x.flip(-1), x)
+    spectrum = None  # FTSurrogate's and BandstopFilter's factors, (B, K, 1, T // 2 + 1)
+    if ft_surrogate_p > 0:
+        n_random = (T - 1) // 2  # positive frequencies but the Nyquist one; it and the mean keep their phase
+        phase = member_uniform(seeds, step, _FT, (B, 1, n_random), device)
+        rotation = torch.where(applied(ft_surrogate_p), torch.exp(2j * math.pi * ft_surrogate_phase * phase), 1)
+        ones = torch.ones(B, K, 1, 1, dtype=rotation.dtype, device=device)
+        spectrum = torch.cat([ones, rotation, ones.expand(B, K, 1, T // 2 + 1 - n_random - 1)], -1)
+    if bandstop_p > 0 and bandstop_hz > 0:
+        u = member_uniform(seeds, step, _BANDSTOP, (B, 1, 1), device)
+        centre = 1 + bandstop_hz / 2 + u * (sample_rate / 2 - 2 - bandstop_hz)
+        freqs = torch.fft.rfftfreq(T, 1 / sample_rate, device=device, dtype=torch.float64)
+        keep = torch.where(applied(bandstop_p), ((freqs - centre).abs() > bandstop_hz / 2).double(), 1.0)
+        spectrum = keep if spectrum is None else spectrum * keep
+    if spectrum is not None:
+        f = torch.fft.rfft(x, dim=-1)
+        x = torch.fft.irfft(f * spectrum.to(f.dtype), n=T, dim=-1)
+    if frequency_shift_p > 0:
+        delta = (2 * member_uniform(seeds, step, _SHIFT, (B,), device) - 1) * frequency_shift_hz
+        x = torch.where(applied(frequency_shift_p), _frequency_shift(x, sample_rate, delta.to(x.dtype)), x)
+    mask = None  # SignFlip's, SmoothTimeMask's and ChannelsDropout's, multiplied
+    if sign_flip_p > 0:
+        mask = torch.where(applied(sign_flip_p), -1.0, 1.0)
+    if time_mask_p > 0:
+        length = round(time_mask_s * sample_rate)
+        start = member_uniform(seeds, step, _MASK, (B, 1, 1), device) * (T - length)
+        t = torch.arange(T, device=device, dtype=torch.float64)
+        s = 1000 / T
+        smooth = torch.sigmoid(s * -(t - start)) + torch.sigmoid(s * (t - start - length))
+        smooth = torch.where(applied(time_mask_p), smooth, 1.0)
+        mask = smooth if mask is None else mask * smooth
+    if channels_dropout_p > 0:
+        u = member_uniform(seeds, step, _DROPOUT, (B, C), device)
+        dropped = torch.sigmoid(1000 * (u - channels_dropout_drop))[..., None]  # braindecode's soft 0/1 mask
+        dropped = torch.where(applied(channels_dropout_p), dropped, 1.0)
+        mask = dropped if mask is None else mask * dropped
+    if mask is not None:
+        x = x * mask.to(x.dtype)
+    return x
+
+
+def _frequency_shift(x, sample_rate, delta):
+    """braindecode's _frequency_shift with one shift per example and member: x (B, K, C, T), delta (B, K)."""
+    T = x.shape[-1]
+    n = 2 ** int(np.ceil(np.log2(T)))
+    f = torch.fft.fft(F.pad(x, (0, n - T)), dim=-1)
+    h = torch.zeros(n, device=x.device, dtype=x.dtype)
+    h[0] = 1
+    if n % 2 == 0:
+        h[n // 2] = 1
+        h[1 : n // 2] = 2
+    else:
+        h[1 : (n + 1) // 2] = 2
+    analytic = torch.fft.ifft(f * h, dim=-1)
+    t = torch.arange(n, device=x.device, dtype=x.dtype) / sample_rate
+    return (analytic * torch.exp(2j * math.pi * delta[..., None, None] * t))[..., :T].real
+
+
+def mixup_draws(seeds, step, B, K, p, alpha, device):
+    """Mixup (Zhang et al., 2018), per member: each example is mixed, with probability p, with
+    the example at a random permutation of the batch, by lam ~ Beta(alpha, alpha) (braindecode's
+    Mixup with beta_per_sample=True); the others keep lam = 1. Returns (perm, lam), both (B, K)."""
+    perm = member_uniform(seeds, step, _MIX_PERM, (B,), device).argsort(0)
+    g1 = _member_gamma(seeds, step, _MIX_LAM, (B,), alpha, device)
+    g2 = _member_gamma(seeds, step, _MIX_LAM + 100, (B,), alpha, device)
+    mixed = member_uniform(seeds, step, _MIX_LAM + 200, (B,), device) < p
+    return perm, torch.where(mixed, g1 / (g1 + g2), torch.ones_like(g1))
+
+
+# ---- class-preserving recombination of motor-imagery trials --------------------------------------
+# Both make new trials of a class from pieces of other trials of the same class, from the
+# member's own training set: segments in time (Lotte, 2015, "segmentation and recombination",
+# as EEG Conformer's S&R, Song et al., 2023), or hemispheres (Pei et al., 2021, BAR).
+
+_SEGMENTS, _HEMISPHERES = 9000, 9500
+
+
+class SameClassDonors:
+    """Draws, for each example of a packed batch, a random training trial of its member with the same label.
+
+    ``train_idx`` (K, n_train) are the members' training trials, ``y`` all labels. A
+    member's donors come only from its own training set, so no validation or test
+    trial is ever mixed in, and the draws are member_uniform's (the same in any pack).
+    """
+
+    def __init__(self, train_idx, y):
+        labels = y[train_idx]  # (K, n)
+        order = labels.argsort(dim=1, stable=True)
+        self.sorted = train_idx.gather(1, order)  # each member's trials, grouped by class
+        n_classes = int(y.max()) + 1
+        self.count = F.one_hot(labels, n_classes).sum(1)  # (K, n_classes)
+        self.start = self.count.cumsum(1) - self.count
+        self.y = y
+
+    def __call__(self, idx, seeds, step, stream):
+        """Donor trial indices (B, K) for the trials ``idx`` (B, K)."""
+        B, K = idx.shape
+        c = self.y[idx]  # (B, K)
+        members = torch.arange(K, device=idx.device).expand(B, K)
+        count, start = self.count[members, c], self.start[members, c]
+        u = member_uniform(seeds, step, stream, (B,), idx.device)
+        pos = start + (u * count).long().clamp_max(count - 1)
+        return self.sorted[members, pos]
+
+
+def segment_recombine(x, Xn, idx, donors, seeds, step, p, n_segments):
+    """With probability p per example, each of ``n_segments`` equal segments in time from its own random
+    same-class donor (Lotte's S&R). x (B, K, C, T) the batch, Xn every trial, idx (B, K) the batch's trials."""
+    B, K, C, T = x.shape
+    applied = member_uniform(seeds, step, _SEGMENTS, (B, 1, 1), x.device) < p
+    cuts = torch.linspace(0, T, n_segments + 1).round().long().tolist()
+    pieces = []
+    for j, (a, b) in enumerate(zip(cuts[:-1], cuts[1:])):
+        donor = donors(idx, seeds, step, _SEGMENTS + 1 + j)
+        pieces.append(torch.where(applied, Xn[:, :, a:b][donor].to(x.dtype), x[..., a:b]))
+    return torch.cat(pieces, -1)
+
+
+def hemisphere_recombine(x, Xn, idx, donors, seeds, step, p, right):
+    """With probability p per example, the right hemisphere's channels from a random same-class donor
+    (Pei et al.'s BAR); the left hemisphere and the midline stay the trial's own. ``right`` (C,) bool."""
+    B = x.shape[0]
+    applied = member_uniform(seeds, step, _HEMISPHERES, (B, 1, 1), x.device) < p
+    donor = Xn[donors(idx, seeds, step, _HEMISPHERES + 1)].to(x.dtype)
+    return torch.where(applied & right[:, None], donor, x)
+
+
+def hemispheres(ch_names):
+    """(C,) bool: the 10-20 electrodes on the right (even numbers); odd numbers are left, 'z' the midline."""
+    side = []
+    for name in ch_names:
+        digits = "".join(ch for ch in name if ch.isdigit())
+        side.append(bool(digits) and int(digits) % 2 == 0)
+    return torch.tensor(side)
+
+
 # ---- model ------------------------------------------------------------------------------------------
 
 def eegnet_kwargs(hp, n_chans, n_outputs, n_times):
@@ -313,13 +540,18 @@ def cyclic_lr(base_lr, max_lr, step_size):
 
 
 def fit(model, X, Xn, y, train_idx, seeds, hp, optimizer="adam", aug=None, eval_epochs=(), on_eval=None,
-        compile=False):
+        compile=False, eeg_aug=None, sample_rate=None):
     """Train every member of ``model`` as SpeechBrain-MOABB trains one fold.
 
     X (n, C, T) are the trials, Xn the same standardized; member k trains on
     ``train_idx[k]``, shuffled by ``seeds[k]``. ``hp`` holds number_of_epochs, lr,
     batch_size and avg_models; ``aug`` the augmentation's arguments (``augment``) or
-    None. ``on_eval(epoch, model)`` is called after each epoch in ``eval_epochs``,
+    None. ``eeg_aug`` instead: ``eeg_augment``'s arguments, ``mixup_p`` and ``mixup_alpha``,
+    ``segments_p`` and ``segments_n`` (segment_recombine), ``hemispheres_p`` and ``right``
+    (hemisphere_recombine); these replace the standardized trials rather than adding
+    augmented copies (as braindecode's AugmentedDataLoader), recombined first, then
+    transformed, then mixed up, with every draw member k's own, from ``seeds[k]``.
+    ``on_eval(epoch, model)`` is called after each epoch in ``eval_epochs``,
     with the model ready to evaluate; training then continues unchanged.
     Returns the final model and the members' mean training loss per epoch, (epochs, K).
     """
@@ -346,21 +578,43 @@ def fit(model, X, Xn, y, train_idx, seeds, hp, optimizer="adam", aug=None, eval_
     dtype = next(model.parameters()).dtype
     trials, train_pos = train_idx.unique(return_inverse=True)
     moments = None
-    if aug is None:
+    if eeg_aug is not None:
+        eeg_aug = dict(eeg_aug)
+        mixup_p, mixup_alpha = eeg_aug.pop("mixup_p", 0.0), eeg_aug.pop("mixup_alpha", 0.2)
+        segments_p, segments_n = eeg_aug.pop("segments_p", 0.0), eeg_aug.pop("segments_n", 8)
+        hemispheres_p, right = eeg_aug.pop("hemispheres_p", 0.0), eeg_aug.pop("right", None)
+        donors = SameClassDonors(train_idx, y) if segments_p > 0 or hemispheres_p > 0 else None
+        if hemispheres_p > 0:
+            right = torch.as_tensor(right, device=device)
+    if aug is None and eeg_aug is None:
         chunks = [model.input_moments(Xn[trials[i : i + 256]].to(dtype)) for i in range(0, len(trials), 256)]
         moments = tuple(torch.cat(parts) for parts in zip(*chunks))
     forward = torch.compile(model, dynamic=False) if compile else model
 
-    def batch_logits(rows, forward=forward, augmented=aug is not None):
+    def batch_logits(rows, forward=forward, augmented=True, step=0):
+        """Logits, the trials' indices (batch, K) and, with mixup, the mixed-in trials' indices and lam."""
         idx = train_idx.gather(1, rows).T  # (batch, K)
-        if not augmented:
+        if eeg_aug is not None and augmented:
+            x = Xn[idx].to(dtype)
+            if segments_p > 0:
+                x = segment_recombine(x, Xn, idx, donors, seeds, step, segments_p, segments_n)
+            if hemispheres_p > 0:
+                x = hemisphere_recombine(x, Xn, idx, donors, seeds, step, hemispheres_p, right)
+            x = eeg_augment(x, seeds, step, sample_rate, **eeg_aug)
+            if mixup_p == 0:
+                return forward(x), idx, None
+            perm, lam = mixup_draws(seeds, step, *idx.shape, mixup_p, mixup_alpha, device)
+            lam = lam.to(dtype)
+            x = lam[..., None, None] * x + (1 - lam[..., None, None]) * x.gather(0, perm[..., None, None].expand_as(x))
+            return forward(x), idx, (idx.gather(0, perm), lam)
+        if aug is None or not augmented:
             if moments is None:
-                return forward(Xn[idx].to(dtype)), idx
+                return forward(Xn[idx].to(dtype)), idx, None
             pos = train_pos.gather(1, rows).T
-            return forward(Xn[idx].to(dtype), tuple(m[pos] for m in moments)), idx
+            return forward(Xn[idx].to(dtype), tuple(m[pos] for m in moments)), idx, None
         x = X[idx].to(dtype)
         x = torch.cat([standardize(x), standardize(augment(x, **aug))])  # originals, then the augmented copies
-        return forward(x), torch.cat([idx, idx])
+        return forward(x), torch.cat([idx, idx]), None
 
     def recalibrate():
         positions = torch.arange(n_train, device=device).expand(K, -1)
@@ -390,10 +644,15 @@ def fit(model, X, Xn, y, train_idx, seeds, hp, optimizer="adam", aug=None, eval_
             if schedule is not None:
                 for group in opt.param_groups:
                     group["lr"] = schedule(step, i == 0)
-            out, idx = batch_logits(order[:, i : i + batch_size])
+            out, idx, mix = batch_logits(order[:, i : i + batch_size], step=step)
             # their nll_loss with class weights: mean over the batch of w_y * NLL (not normalized by the weights)
             nll = F.cross_entropy(out.float().permute(0, 2, 1), y[idx], reduction="none")  # (batch, K)
-            losses = (class_weights[members, y[idx]] * nll).mean(0)
+            weighted = class_weights[members, y[idx]] * nll
+            if mix is not None:  # mixup: lam of the loss for the trial's label, 1 - lam for the mixed-in one's
+                other, lam = mix
+                nll_other = F.cross_entropy(out.float().permute(0, 2, 1), y[other], reduction="none")
+                weighted = lam.float() * weighted + (1 - lam.float()) * class_weights[members, y[other]] * nll_other
+            losses = weighted.mean(0)
             opt.zero_grad(set_to_none=True)
             losses.sum().backward()  # each member gets exactly its own gradient
             opt.step()
