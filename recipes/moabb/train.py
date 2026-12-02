@@ -168,7 +168,7 @@ def fit(model, X, y, train_idx, seeds, epochs, lr, batch_size, weight_decay=None
     # train_pos[k, i] is train_idx[k, i]'s row in them
     dtype = next(model.parameters()).dtype
     moments = None
-    if hasattr(model, "input_moments"):
+    if getattr(model, "uses_input_moments", False):
         trials, train_pos = train_idx.unique(return_inverse=True)
         chunks = [model.input_moments(X[trials[i : i + 256]].to(dtype)) for i in range(0, len(trials), 256)]
         moments = tuple(torch.cat(parts) for parts in zip(*chunks))

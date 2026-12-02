@@ -22,7 +22,9 @@ fold of a trial as one PackedEEGNet. sb_search.py runs the search around it.
   evaluation, so ``bn_momentum`` has no effect.
 
 ``architecture: ATCNet`` trains braindecode's ATCNet (PackedATCNet) the same way, with
-SpeechBrain's init; SpeechBrain-MOABB has no ATCNet to compare with.
+SpeechBrain's init; SpeechBrain-MOABB has no ATCNet to compare with. ``architecture:
+EEGConformer`` trains SpeechBrain-MOABB's own EEGConformer (brainfold's port of it,
+PackedEEGConformer), not braindecode's, whose attention scale and readout differ.
 
 Differences from SpeechBrain-MOABB, besides packing: braindecode's EEGNet
 instead of theirs (same layers; max-norm through a parametrization instead of
@@ -44,7 +46,7 @@ import torch
 import torch.nn.functional as F
 from sklearn.metrics import balanced_accuracy_score, cohen_kappa_score, f1_score
 
-from brainfold import PackedATCNet, PackedEEGNet
+from brainfold import PackedATCNet, PackedEEGConformer, PackedEEGNet
 from train import predict, recalibrate_batch_norms
 
 warnings.filterwarnings("ignore", message=".*standard_1005.*")
@@ -502,12 +504,32 @@ def atcnet_kwargs(hp, n_chans, n_outputs, n_times, sfreq):
     return dict(n_chans=n_chans, n_outputs=n_outputs, n_times=n_times, sfreq=sfreq, **kwargs)
 
 
+def eegconformer_kwargs(hp, n_chans, n_outputs, n_times):
+    """EEGConformer arguments for SpeechBrain-MOABB's EEGConformer hyperparameters (their EEGConformer.yaml).
+
+    Both convs have attn_heads * cnn_temporal_kernels_multiplier filters (the embedding size),
+    pools are multiples of 4 samples, and one dropout serves the conv module and the transformer.
+    """
+    E = hp["attn_heads"] * hp["cnn_temporal_kernels_multiplier"]
+    return dict(
+        n_chans=n_chans, n_outputs=n_outputs, n_times=n_times, cnn_temporal_kernels=E, cnn_spatial_kernels=E,
+        cnn_temporal_kernelsize=hp["cnn_temporal_kernelsize"], cnn_poolsize=4 * hp["cnn_poolsize_"],
+        cnn_poolstride=4 * hp["cnn_poolstride_"], cnn_dropout=hp["dropout"], attn_depth=hp["attn_depth"],
+        attn_heads=hp["attn_heads"], attn_dropout=hp["dropout"], bn_momentum=hp.get("bn_momentum", 0.01),
+    )
+
+
+PACKED = {"EEGNet": PackedEEGNet, "ATCNet": PackedATCNet, "EEGConformer": PackedEEGConformer}
+
+
 def model_kwargs(architecture, hp, n_chans, n_outputs, n_times, sfreq):
-    """``build``'s model arguments for ``architecture`` (EEGNet or ATCNet) and hyperparameters ``hp``."""
+    """``build``'s model arguments for ``architecture`` (a key of PACKED) and hyperparameters ``hp``."""
     if architecture == "EEGNet":
         return eegnet_kwargs(hp, n_chans, n_outputs, n_times)
     if architecture == "ATCNet":
         return atcnet_kwargs(hp, n_chans, n_outputs, n_times, sfreq)
+    if architecture == "EEGConformer":
+        return eegconformer_kwargs(hp, n_chans, n_outputs, n_times)
     raise ValueError(f"unknown architecture {architecture!r}")
 
 
@@ -538,15 +560,14 @@ def init_like_speechbrain(model):
 
 
 def build(kwargs, seeds, device, architecture="EEGNet"):
-    """A packed model whose member k is braindecode's ``architecture`` initialized by SpeechBrain from seeds[k]."""
-    import braindecode.models
-
-    packed = {"EEGNet": PackedEEGNet, "ATCNet": PackedATCNet}[architecture]
+    """A packed model whose member k is ``architecture`` (braindecode's, or brainfold's EEGConformer)
+    initialized by SpeechBrain from seeds[k]."""
+    packed = PACKED[architecture]
     members = []
     with torch.random.fork_rng(devices=[]):
         for seed in seeds:
             torch.manual_seed(seed)
-            members.append(init_like_speechbrain(getattr(braindecode.models, architecture)(**kwargs)))
+            members.append(init_like_speechbrain(packed.member_class()(**kwargs)))
     return packed.from_braindecode(members).to(device)
 
 
@@ -619,7 +640,7 @@ def fit(model, X, Xn, y, train_idx, seeds, hp, optimizer="adam", aug=None, eval_
         donors = SameClassDonors(train_idx, y) if segments_p > 0 or hemispheres_p > 0 else None
         if hemispheres_p > 0:
             right = torch.as_tensor(right, device=device)
-    if aug is None and eeg_aug is None:
+    if aug is None and eeg_aug is None and model.uses_input_moments:
         chunks = [model.input_moments(Xn[trials[i : i + 256]].to(dtype)) for i in range(0, len(trials), 256)]
         moments = tuple(torch.cat(parts) for parts in zip(*chunks))
     forward = torch.compile(model, dynamic=False) if compile else model

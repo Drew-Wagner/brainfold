@@ -1,0 +1,85 @@
+# The nested search (nested_search.py) for EEG Conformer on BNCI2014001: SpeechBrain-MOABB's
+# own search, from benchmarks/MOABB/hparams/MotorImagery/BNCI2014001/EEGConformer.yaml
+# (speechbrain/benchmarks), nested as bnci2014001_eegnet.yaml's. The model is theirs
+# (brainfold.eegconformer, checked against models/EEGConformer.py to 1e-14), not
+# braindecode's, so their priors and tuned values mean the same model.
+#
+# Both steps, as for EEGNet: step 1 trains without augmentation, step 2 searches their
+# four augmentations, and the final models train with them. Their priors only: unlike
+# bnci2014001_eegnet.yaml, no bn_momentum search (fixed at 0.01 in their EEGConformer).
+
+architecture: EEGConformer
+dataset: BNCI2014_001
+n_classes: 4
+sample_rate: 125  # Hz, after MOABB's resampling
+valid_ratio: 0.2
+metric: acc  # balanced accuracy
+seed: 1986
+final_seeds: 10
+trials: 50
+startup_trials: 20
+ei_candidates: 24
+pack_size: 18
+
+# Their hparams file's values, used where a step doesn't search them.
+fixed:
+  fmin: 0.18
+  fmax: 27.6
+  tmin: 0.0
+  tmax: 2.2
+  n_steps_channel_selection: 3
+  avg_models: 8
+  number_of_epochs: 976
+  lr: 0.0001
+  batch_size_exponent: 6
+  max_num_segments: 6
+  amp_delta: 0.4081
+  shift_delta_: 15  # not searched (their flag lacks the '@'): shifts of -19 to 18 samples
+  snr_white_low: 2.5
+  snr_white_delta: 13.1
+  cnn_temporal_kernels_multiplier: 11  # both convs have attn_heads x this many filters
+  cnn_temporal_kernelsize: 46
+  cnn_poolsize_: 5  # x 4 samples
+  cnn_poolstride_: 6  # x 4 samples
+  attn_depth: 3
+  attn_heads: 4
+  dropout: 0.07959  # conv module and transformer
+
+# Their Orion priors, step by step.
+search:
+  step1:
+    fmin: uniform(0.1, 5, precision=2)
+    fmax: uniform(20.0, 50.0, precision=3)
+    tmax: uniform(1.0, 4.0, precision=2)
+    n_steps_channel_selection: uniform(1, 3, discrete=True)
+    avg_models: uniform(1, 15, discrete=True)
+    number_of_epochs: uniform(250, 1000, discrete=True)
+    lr: choices([0.01, 0.005, 0.001, 0.0005, 0.0001])
+    batch_size_exponent: uniform(4, 6, discrete=True)
+    cnn_temporal_kernels_multiplier: uniform(4, 16, discrete=True)
+    cnn_temporal_kernelsize: uniform(5, 62, discrete=True)
+    cnn_poolsize_: uniform(1, 10, discrete=True)
+    cnn_poolstride_: uniform(1, 10, discrete=True)
+    attn_depth: uniform(1, 4, discrete=True)
+    attn_heads: uniform(1, 4, discrete=True)
+    dropout: uniform(0.0, 0.5)
+  step2:
+    max_num_segments: uniform(2, 6, discrete=True)
+    amp_delta: uniform(0.0, 0.5)
+    snr_white_low: uniform(0.0, 15, precision=2)
+    snr_white_delta: uniform(5.0, 20.0, precision=3)
+
+nested:
+  held_out: null
+  inner_folds: 3
+  seeds: 2
+  pack_size: 54  # 9 subjects x 3 inner folds x 2 seeds; a pack that runs out of memory is split
+  select:
+    step1: flops
+    step2: null
+  width: 1.0
+  spread: se
+  alpha: 0.05
+
+permutation_null:
+  runs_per_session: 6

@@ -30,7 +30,8 @@ Three changes to their protocol, in the `nested` section of the hparams file:
   subject's folds and trials are correlated. "Simplest" is fewest ``flops``
   (one trial's forward) or ``params``; ``null`` chooses the best.
 
-``architecture`` (EEGNet by default, or ATCNet: hparams/sb_moabb/bnci2014001_atcnet.yaml)
+``architecture`` (EEGNet by default; ATCNet or EEGConformer: hparams/sb_moabb/bnci2014001_atcnet.yaml,
+bnci2014001_eegconformer.yaml)
 picks the model; ``nested.final_augment: false`` trains the final models without
 augmentation (for a search with no step 2).
 
@@ -70,11 +71,10 @@ from train import load_hparams
 # ---- choosing a trial --------------------------------------------------------------------------------
 
 def complexity(kwargs, architecture="EEGNet"):
-    """Parameters and FLOPs (one trial's forward, multiply-adds counted twice) of one braindecode model."""
-    import braindecode.models
+    """Parameters and FLOPs (one trial's forward, multiply-adds counted twice) of one unpacked model."""
     from torch.utils.flop_counter import FlopCounterMode
 
-    model = getattr(braindecode.models, architecture)(**kwargs).eval()
+    model = protocol.PACKED[architecture].member_class()(**kwargs).eval()
     with FlopCounterMode(display=False) as counter, torch.no_grad():
         model(torch.zeros(1, kwargs["n_chans"], kwargs["n_times"]))
     return dict(params=sum(p.numel() for p in model.parameters()), flops=int(counter.get_total_flops()))

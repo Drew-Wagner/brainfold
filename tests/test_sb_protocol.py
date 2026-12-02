@@ -264,6 +264,43 @@ def test_atcnet_pack_equals_members():
                 torch.testing.assert_close(packed.member_state_dict(k)[key], value, msg=key)
 
 
+CONFORMER_HP = dict(cnn_temporal_kernels_multiplier=3, cnn_temporal_kernelsize=13, cnn_poolsize_=3,
+                    cnn_poolstride_=2, attn_depth=2, attn_heads=2, dropout=0.0)
+
+
+def test_eegconformer_kwargs_and_init():
+    """SpeechBrain-MOABB's EEGConformer.yaml arithmetic, and their init (LayerNorm and BatchNorm at 1)."""
+    kwargs = protocol.model_kwargs("EEGConformer", CONFORMER_HP, 6, 3, 120, 125)
+    assert kwargs["cnn_temporal_kernels"] == kwargs["cnn_spatial_kernels"] == 6
+    assert (kwargs["cnn_poolsize"], kwargs["cnn_poolstride"], kwargs["bn_momentum"]) == (12, 8, 0.01)
+    model = protocol.init_like_speechbrain(protocol.PACKED["EEGConformer"].member_class()(**kwargs))
+    for name, module in model.named_modules():
+        if isinstance(module, protocol.NORMS):
+            assert (module.weight == 1).all() and (module.bias == 0).all(), name
+        elif isinstance(module, (torch.nn.Linear, torch.nn.Conv2d)):
+            assert (module.bias == 0).all() and (module.weight != 0).any(), name
+
+
+def test_eegconformer_pack_equals_members():
+    g = torch.Generator().manual_seed(0)
+    X = torch.randn(60, 6, 120, generator=g, dtype=torch.float64) * 5 + 1
+    Xn = protocol.standardize(X)
+    y = torch.randint(3, (60,), generator=g)
+    train_idx = torch.stack([torch.arange(0, 30), torch.randperm(60, generator=g)[:30]])
+    seeds = [3, 4]
+    kwargs = protocol.model_kwargs("EEGConformer", CONFORMER_HP, 6, 3, 120, 125)
+    settings = dict(number_of_epochs=3, lr=5e-3, batch_size=8, avg_models=2)
+    packed = protocol.build(kwargs, seeds, "cpu", "EEGConformer").double()
+    packed, losses = protocol.fit(packed, X, Xn, y, train_idx, seeds, settings)
+    for k, seed in enumerate(seeds):
+        alone = protocol.build(kwargs, [seed], "cpu", "EEGConformer").double()
+        alone, alone_losses = protocol.fit(alone, X, Xn, y, train_idx[k : k + 1], [seed], settings)
+        torch.testing.assert_close(losses[:, k : k + 1], alone_losses)
+        for key, value in alone.member_state_dict(0).items():
+            if not key.endswith("num_batches_tracked"):
+                torch.testing.assert_close(packed.member_state_dict(k)[key], value, msg=key)
+
+
 # ---- nested_search.py ---------------------------------------------------------------------------
 
 # ---- EEG augmentation (ported from branch protocol-improvements) and recombination -----------------

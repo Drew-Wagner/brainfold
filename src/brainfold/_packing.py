@@ -17,6 +17,14 @@ class PackedModel(nn.Module):
 
     braindecode_name: str  # the model's class in braindecode.models
     n_models: int
+    uses_input_moments = True  # whether forward takes ``input_moments``' precomputed moments
+
+    @classmethod
+    def member_class(cls):
+        """The class of one member: braindecode's by default."""
+        import braindecode.models
+
+        return getattr(braindecode.models, cls.braindecode_name)
 
     def _layout(self) -> list[tuple[str, Tensor, tuple[int, ...]]]:
         """(braindecode key, packed tensor, member shape) for every member tensor.
@@ -123,10 +131,8 @@ class PackedModel(nn.Module):
         return torch.cat([e for e, _ in parts]), torch.cat([M for _, M in parts])
 
     def to_braindecode(self) -> list:
-        """The members as separate braindecode models (copies)."""
-        import braindecode.models
-
-        model_class = getattr(braindecode.models, self.braindecode_name)
+        """The members as separate braindecode models (copies), or ``member_class``'s."""
+        model_class = self.member_class()
         reference = next(self.parameters())
         models = []
         for state in self.to_state_dicts():
