@@ -1,0 +1,93 @@
+# The nested search (nested_search.py) for ATCNet on BNCI2014001. SpeechBrain-MOABB has
+# no ATCNet (speechbrain/benchmarks 413fa85 has EEGNet, ShallowConvNet and EEGConformer),
+# so this mirrors bnci2014001_eegnet.yaml: the same data, training and protocol, and the
+# same priors for everything that isn't the architecture (fmin from 0.1 Hz, a window from
+# cue onset to tmax), so the question stays the same: does a free search find the cue?
+# The architecture's priors are ours, around the official ATCNet (Altaheri et al., 2022)
+# scaled from 250 Hz to 125 Hz (temporal kernel 64 -> 32 samples, first pool 8 -> 4), and
+# where EEGNet has a counterpart, its prior's range.
+#
+# Step 1 only: no augmentation search, and the final models train without augmentation,
+# as the cue checks' models did. Adam without weight decay (SpeechBrain-MOABB's training,
+# not the official ATCNet's L2), their cyclic learning rate and checkpoint averaging.
+
+architecture: ATCNet
+dataset: BNCI2014_001
+n_classes: 4
+sample_rate: 125  # Hz, after MOABB's resampling
+valid_ratio: 0.2
+metric: acc  # balanced accuracy
+seed: 1986
+final_seeds: 10
+trials: 50
+startup_trials: 20
+ei_candidates: 24
+pack_size: 18
+
+fixed:
+  # data and training: as bnci2014001_eegnet.yaml (all searched in step 1 except tmin)
+  fmin: 0.13
+  fmax: 46.0
+  tmin: 0.0
+  tmax: 4.0
+  n_steps_channel_selection: 2
+  avg_models: 10
+  number_of_epochs: 862
+  lr: 0.0001
+  batch_size_exponent: 4
+  # ATCNet: the official model at 125 Hz; braindecode's argument names
+  conv_block_n_filters: 16
+  conv_block_depth_mult: 2
+  conv_block_kernel_length_1: 32
+  conv_block_kernel_length_2: 16
+  conv_block_pool_size_1: 4  # not searched, as EEGNet's first pool (cnn_spatial_pool) isn't
+  conv_block_pool_size_2: 7
+  dropout: 0.3  # conv block and TCN, as the official model's
+  n_windows: 5
+  num_heads: 2  # not searched
+  head_dim: 8  # not searched
+  att_drop_prob: 0.5  # not searched
+  tcn_depth: 2
+  tcn_kernel_size: 4
+  max_norm_const: 0.25  # not searched, as EEGNet's dense_max_norm isn't
+  conv_max_norm_const: 0.6  # not searched
+  concat: false
+
+search:
+  step1:
+    # as bnci2014001_eegnet.yaml
+    fmin: uniform(0.1, 5, precision=2)
+    fmax: uniform(20.0, 50.0, precision=3)
+    tmax: uniform(1.0, 4.0, precision=2)
+    n_steps_channel_selection: uniform(1, 3, discrete=True)
+    avg_models: uniform(1, 15, discrete=True)
+    number_of_epochs: uniform(250, 1000, discrete=True)
+    lr: choices([0.01, 0.005, 0.001, 0.0005, 0.0001])
+    batch_size_exponent: uniform(4, 6, discrete=True)
+    # ATCNet. EEGNet's counterparts: F1 4-64 (capped at 32 here: F1 x D channels feed every
+    # window's attention and TCN, whose cost grows with its square), D 1-4, temporal kernel
+    # 24-62, separable kernel 3-24, second pool 1-8, dropout 0-0.5
+    conv_block_n_filters: uniform(4, 32, discrete=True)
+    conv_block_depth_mult: uniform(1, 4, discrete=True)
+    conv_block_kernel_length_1: uniform(24, 62, discrete=True)
+    conv_block_kernel_length_2: uniform(3, 24, discrete=True)
+    conv_block_pool_size_2: uniform(1, 8, discrete=True)
+    dropout: uniform(0.0, 0.5)
+    n_windows: uniform(1, 8, discrete=True)
+    tcn_depth: uniform(1, 3, discrete=True)
+    tcn_kernel_size: uniform(2, 6, discrete=True)
+
+nested:
+  held_out: null
+  inner_folds: 3
+  seeds: 2
+  pack_size: 54  # 9 subjects x 3 inner folds x 2 seeds; a pack that runs out of memory is split
+  select:
+    step1: flops
+  width: 1.0
+  spread: se
+  alpha: 0.05
+  final_augment: false  # no step 2: the final models train as step 1's trials did
+
+permutation_null:
+  runs_per_session: 6

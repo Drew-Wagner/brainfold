@@ -21,6 +21,9 @@ fold of a trial as one PackedEEGNet. sb_search.py runs the search around it.
   statistics are recomputed on the (unaugmented) training set before every
   evaluation, so ``bn_momentum`` has no effect.
 
+``architecture: ATCNet`` trains braindecode's ATCNet (PackedATCNet) the same way, with
+SpeechBrain's init; SpeechBrain-MOABB has no ATCNet to compare with.
+
 Differences from SpeechBrain-MOABB, besides packing: braindecode's EEGNet
 instead of theirs (same layers; max-norm through a parametrization instead of
 renormalizing the weights in place, and even kernels padded to T + 1), the
@@ -41,7 +44,7 @@ import torch
 import torch.nn.functional as F
 from sklearn.metrics import balanced_accuracy_score, cohen_kappa_score, f1_score
 
-from brainfold import PackedEEGNet
+from brainfold import PackedATCNet, PackedEEGNet
 from train import predict, recalibrate_batch_norms
 
 warnings.filterwarnings("ignore", message=".*standard_1005.*")
@@ -486,8 +489,37 @@ def eegnet_kwargs(hp, n_chans, n_outputs, n_times):
     )
 
 
+def atcnet_kwargs(hp, n_chans, n_outputs, n_times, sfreq):
+    """braindecode ATCNet arguments: hp's ATCNet arguments by name, and ``dropout`` for the conv block and TCN.
+
+    Kernel lengths and pools are in samples at ``sfreq``. Like braindecode's ATCNet,
+    the model shrinks its kernels, pools and windows for inputs too short for them.
+    """
+    from brainfold.atcnet import ATCNET_ARGS
+
+    kwargs = {name: hp[name] for name in ATCNET_ARGS if name in hp}
+    kwargs.update(conv_block_dropout=hp["dropout"], tcn_drop_prob=hp["dropout"])
+    return dict(n_chans=n_chans, n_outputs=n_outputs, n_times=n_times, sfreq=sfreq, **kwargs)
+
+
+def model_kwargs(architecture, hp, n_chans, n_outputs, n_times, sfreq):
+    """``build``'s model arguments for ``architecture`` (EEGNet or ATCNet) and hyperparameters ``hp``."""
+    if architecture == "EEGNet":
+        return eegnet_kwargs(hp, n_chans, n_outputs, n_times)
+    if architecture == "ATCNet":
+        return atcnet_kwargs(hp, n_chans, n_outputs, n_times, sfreq)
+    raise ValueError(f"unknown architecture {architecture!r}")
+
+
+NORMS = (torch.nn.modules.batchnorm._NormBase, torch.nn.LayerNorm, torch.nn.GroupNorm)
+
+
 def init_like_speechbrain(model):
-    """MOABBBrain.init_model: Xavier-uniform weights except normalizations' (1), zero biases."""
+    """MOABBBrain.init_model: Xavier-uniform weights except normalizations' (1), zero biases.
+
+    Normalizations are told by type: braindecode's ATCNet classifier (ParametrizedMaxNormLinear)
+    has "Norm" in its name but is a linear layer.
+    """
     for module in model.modules():
         if torch.nn.utils.parametrize.is_parametrized(module, "weight"):  # braindecode's max-norm layers
             weight = module.parametrizations.weight.original
@@ -496,7 +528,7 @@ def init_like_speechbrain(model):
         bias = getattr(module, "bias", None)
         with torch.no_grad():
             if isinstance(weight, torch.Tensor):
-                if "Norm" in type(module).__name__:
+                if isinstance(module, NORMS):
                     weight.fill_(1)
                 else:
                     torch.nn.init.xavier_uniform_(weight)
@@ -505,16 +537,17 @@ def init_like_speechbrain(model):
     return model
 
 
-def build(kwargs, seeds, device):
-    """A PackedEEGNet whose member k is braindecode's EEGNet initialized by SpeechBrain from seeds[k]."""
-    from braindecode.models import EEGNet
+def build(kwargs, seeds, device, architecture="EEGNet"):
+    """A packed model whose member k is braindecode's ``architecture`` initialized by SpeechBrain from seeds[k]."""
+    import braindecode.models
 
+    packed = {"EEGNet": PackedEEGNet, "ATCNet": PackedATCNet}[architecture]
     members = []
     with torch.random.fork_rng(devices=[]):
         for seed in seeds:
             torch.manual_seed(seed)
-            members.append(init_like_speechbrain(EEGNet(**kwargs)))
-    return PackedEEGNet.from_braindecode(members).to(device)
+            members.append(init_like_speechbrain(getattr(braindecode.models, architecture)(**kwargs)))
+    return packed.from_braindecode(members).to(device)
 
 
 # ---- training ---------------------------------------------------------------------------------------

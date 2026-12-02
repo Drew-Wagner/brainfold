@@ -140,7 +140,9 @@ def prepare(hp, recordings, cfg, args):
 
     ch_names = [recordings.info.ch_names[c] for c in channels]
     data["aug"], data["eeg_aug"] = augmentation(hp, cfg, X.shape[-1], ch_names)
-    data["kwargs"] = protocol.eegnet_kwargs(hp, X.shape[1], cfg["n_classes"], X.shape[2])
+    data["architecture"] = cfg.get("architecture", "EEGNet")
+    data["kwargs"] = protocol.model_kwargs(data["architecture"], hp, X.shape[1], cfg["n_classes"], X.shape[2],
+                                           cfg["sample_rate"])
     return data
 
 
@@ -168,7 +170,7 @@ def train_runs(data, runs, pack_size, args, label):
         peak_memory(device)
         t = time.perf_counter()
         try:
-            model = protocol.build(data["kwargs"], pack_seeds, device)
+            model = protocol.build(data["kwargs"], pack_seeds, device, data["architecture"])
             _, member_losses = protocol.fit(model, X, Xn, y, train_idx, pack_seeds, hp, optimizer=args.optimizer,
                                             aug=data["aug"], eval_epochs=data["eval_epochs"], on_eval=on_eval,
                                             compile=args.compile, eeg_aug=data["eeg_aug"],

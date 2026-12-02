@@ -30,6 +30,10 @@ Three changes to their protocol, in the `nested` section of the hparams file:
   subject's folds and trials are correlated. "Simplest" is fewest ``flops``
   (one trial's forward) or ``params``; ``null`` chooses the best.
 
+``architecture`` (EEGNet by default, or ATCNet: hparams/sb_moabb/bnci2014001_atcnet.yaml)
+picks the model; ``nested.final_augment: false`` trains the final models without
+augmentation (for a search with no step 2).
+
 Each step also records, for every trial, a one-sided sign-flip permutation
 p-value for the best being better than it, over subjects (exact up to 16
 subjects). The final test scores carry Combrisson and Jerbi's (2015) binomial
@@ -65,12 +69,12 @@ from train import load_hparams
 
 # ---- choosing a trial --------------------------------------------------------------------------------
 
-def complexity(kwargs):
-    """Parameters and FLOPs (one trial's forward, multiply-adds counted twice) of one EEGNet."""
-    from braindecode.models import EEGNet
+def complexity(kwargs, architecture="EEGNet"):
+    """Parameters and FLOPs (one trial's forward, multiply-adds counted twice) of one braindecode model."""
+    import braindecode.models
     from torch.utils.flop_counter import FlopCounterMode
 
-    model = EEGNet(**kwargs).eval()
+    model = getattr(braindecode.models, architecture)(**kwargs).eval()
     with FlopCounterMode(display=False) as counter, torch.no_grad():
         model(torch.zeros(1, kwargs["n_chans"], kwargs["n_times"]))
     return dict(params=sum(p.numel() for p in model.parameters()), flops=int(counter.get_total_flops()))
@@ -133,12 +137,12 @@ def search_trial(hp, seeds, held_out, recordings, cfg, args, label):
     for row in result["rows"]:
         by_subject.setdefault(row["fold"].split("_")[0], []).append(row[f"valid_{cfg['metric']}"])
     per_subject = [float(np.mean(by_subject[s])) for s in sorted(by_subject)]
-    return dict(result, per_subject=per_subject, data_seconds=data["data_seconds"], **complexity(data["kwargs"]))
+    return dict(result, per_subject=per_subject, data_seconds=data["data_seconds"], **complexity(data["kwargs"], data["architecture"]))
 
 
 def final_evaluation(hp, seeds, held_out, recordings, cfg, args):
     """Train on every training session with ``hp`` and each seed; rows of test scores per subject and seed."""
-    data = prepare(dict(hp, augment=True), recordings, cfg, args)
+    data = prepare(dict(hp, augment=cfg["nested"].get("final_augment", True)), recordings, cfg, args)
     folds = protocol.nested_folds(data["subjects"], data["sessions"], held_out, cfg["nested"]["inner_folds"])
     runs = [(name, seed, train, dict(test=test)) for seed in seeds for name, train, test, _ in folds]
     result = train_runs(data, runs, cfg["nested"]["pack_size"], args, f"heldout{held_out}/final")

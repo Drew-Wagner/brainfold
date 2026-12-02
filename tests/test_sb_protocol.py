@@ -187,6 +187,26 @@ def test_init_like_speechbrain():
     assert spatial.abs().max() <= bound and spatial.abs().max() > 0.9 * bound
 
 
+ATCNET_HP = dict(conv_block_n_filters=4, conv_block_depth_mult=2, conv_block_kernel_length_1=16,
+                 conv_block_kernel_length_2=4, conv_block_pool_size_1=2, conv_block_pool_size_2=3, dropout=0.0,
+                 n_windows=3, num_heads=2, head_dim=4, att_drop_prob=0.0, tcn_depth=2, tcn_kernel_size=3,
+                 max_norm_const=0.25, conv_max_norm_const=0.6, concat=False)
+
+
+def test_init_like_speechbrain_atcnet():
+    """Only normalizations start at 1: ATCNet's ParametrizedMaxNormLinear has "Norm" in its name."""
+    from braindecode.models import ATCNet
+
+    model = protocol.init_like_speechbrain(ATCNet(**protocol.model_kwargs("ATCNet", ATCNET_HP, 6, 3, 120, 125)))
+    for name, module in model.named_modules():
+        weight = getattr(module, "weight", None)
+        if isinstance(module, protocol.NORMS):
+            assert (weight == 1).all(), name
+        elif name.startswith("final_layer.") and hasattr(module, "parametrizations"):
+            original = module.parametrizations.weight.original
+            assert (original != 1).any() and (module.bias == 0).all(), name
+
+
 @pytest.mark.parametrize("optimizer, avg_models", [("adam", 3), ("adam", 1), ("schedule-free", 1)])
 def test_pack_equals_members(optimizer, avg_models):
     g = torch.Generator().manual_seed(0)
@@ -220,6 +240,28 @@ def test_pack_equals_members(optimizer, avg_models):
         for epoch in (2, 4):  # the evaluations train_idx[:1] of the pack-of-one see member 0's trials
             if k == 0:
                 torch.testing.assert_close(seen["packed"][epoch][:, :1], seen[k][epoch])
+
+
+def test_atcnet_pack_equals_members():
+    g = torch.Generator().manual_seed(0)
+    X = torch.randn(60, 6, 120, generator=g, dtype=torch.float64) * 5 + 1
+    Xn = protocol.standardize(X)
+    y = torch.randint(3, (60,), generator=g)
+    train_idx = torch.stack([torch.arange(0, 30), torch.randperm(60, generator=g)[:30]])
+    seeds = [3, 4]
+    kwargs = protocol.model_kwargs("ATCNet", ATCNET_HP, 6, 3, 120, 125)
+    settings = dict(number_of_epochs=3, lr=5e-3, batch_size=8, avg_models=2)
+    packed = protocol.build(kwargs, seeds, "cpu", "ATCNet").double()
+    packed.att_block_drop.p = 0.0  # braindecode's fixed 0.3 in the attention block: masks differ by pack
+    packed, losses = protocol.fit(packed, X, Xn, y, train_idx, seeds, settings)
+    for k, seed in enumerate(seeds):
+        alone = protocol.build(kwargs, [seed], "cpu", "ATCNet").double()
+        alone.att_block_drop.p = 0.0
+        alone, alone_losses = protocol.fit(alone, X, Xn, y, train_idx[k : k + 1], [seed], settings)
+        torch.testing.assert_close(losses[:, k : k + 1], alone_losses)
+        for key, value in alone.member_state_dict(0).items():
+            if not key.endswith("num_batches_tracked"):
+                torch.testing.assert_close(packed.member_state_dict(k)[key], value, msg=key)
 
 
 # ---- nested_search.py ---------------------------------------------------------------------------
